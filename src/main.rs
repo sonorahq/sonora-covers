@@ -545,7 +545,10 @@ mod tests {
         client.read_to_string(&mut refusal).await.unwrap();
         assert!(refusal.starts_with("HTTP/1.1 429"));
         tokio::time::sleep(LIFE).await;
-        assert!(stalled.iter().all(|(_, answered)| answered.is_finished()));
+        for (_client, answered) in stalled {
+            assert!(answered.is_finished());
+            answered.await.unwrap();
+        }
         assert!(server.seats.take(peer.ip()).is_some());
     }
 }
