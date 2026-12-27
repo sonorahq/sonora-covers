@@ -1,24 +1,37 @@
 //! A temporary host for the covers Sonora puts on a Discord status. It takes uploads the way Uguu
 //! does and keeps each picture in memory for three hours.
 
-use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
+mod picture;
+mod proxy;
+mod rate;
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use imagesize::ImageType;
 use rand::distr::{Alphanumeric, SampleString as _};
 use serde::Serialize;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tower_service::Service as _;
 use tracing_subscriber::EnvFilter;
+
+use crate::proxy::Trusted;
+use crate::rate::Rate;
 
 /// The port the server listens on when `PORT` names none.
 const PORT: u16 = 8080;
@@ -33,6 +46,26 @@ const MAX_SIDE: usize = 1024;
 /// How much all kept covers may weigh together when `MAX_MEMORY` names no other number of bytes.
 /// Past it the oldest covers go first.
 const MAX_MEMORY: usize = 256 << 20;
+/// How many covers are kept at most, whatever they weigh.
+const MAX_COVERS: usize = 20_000;
+/// What keeping a cover takes besides its picture, in bytes.
+const OVERHEAD: usize = 512;
+/// How many uploads are read at once. Each may hold a whole picture in memory.
+const UPLOADS: usize = 64;
+/// How long one upload may take.
+const UPLOAD: Duration = Duration::from_secs(20);
+/// An upload counts once more against the allowance of its address for every so many bytes. A
+/// cover from Sonora mostly stays below it.
+const WEIGHT: f64 = (128 << 10) as f64;
+/// How many connections the server holds at once. More wait until one ends.
+const MAX_CONNECTIONS: usize = 1024;
+/// How long a client may take to send the head of a request, which is also how long a connection
+/// may stay open without one.
+const HEAD: Duration = Duration::from_secs(15);
+/// The most a connection may send as the head of a request.
+const MAX_HEAD: usize = 16 << 10;
+/// How long to wait before taking connections again when the system has no room for another.
+const CROWDED: Duration = Duration::from_secs(1);
 /// How often covers past their lifetime are dropped.
 const SWEEP: Duration = Duration::from_secs(60);
 /// The length of the random part of a cover's name.
@@ -41,6 +74,10 @@ const NAME_LENGTH: usize = 12;
 /// What every request handler shares.
 struct Server {
     covers: Mutex<Covers>,
+    /// Room for one more upload to be read.
+    uploads: Semaphore,
+    rate: Rate,
+    trusted: Trusted,
     /// The address covers are served under, from `PUBLIC_URL`, else taken from each upload's
     /// `Host`.
     public: Option<String>,
@@ -49,6 +86,8 @@ struct Server {
 /// The covers being served, and their weight together.
 struct Covers {
     by_name: HashMap<String, Cover>,
+    /// The name of every cover, oldest first.
+    order: VecDeque<String>,
     weight: usize,
     limit: usize,
 }
@@ -79,40 +118,49 @@ struct Uploaded {
 }
 
 impl Covers {
-    /// Keeps `cover` under `name`, dropping the oldest covers while the total weighs more than
-    /// the limit.
-    fn insert(&mut self, name: String, cover: Cover) {
-        self.weight += cover.bytes.len();
-        self.by_name.insert(name, cover);
-        while self.weight > self.limit {
-            let Some(oldest) = self
-                .by_name
-                .iter()
-                .min_by_key(|(_, cover)| cover.at)
-                .map(|(name, _)| name.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest);
+    fn new(limit: usize) -> Self {
+        Self {
+            by_name: HashMap::new(),
+            order: VecDeque::new(),
+            weight: 0,
+            limit,
         }
     }
 
-    fn remove(&mut self, name: &str) {
-        if let Some(cover) = self.by_name.remove(name) {
-            self.weight -= cover.bytes.len();
+    /// Keeps `cover` under `name`, a new one, dropping the oldest covers while there are too many
+    /// or they weigh more than the limit together.
+    fn insert(&mut self, name: String, cover: Cover) {
+        self.weight += cover.weight();
+        self.order.push_back(name.clone());
+        self.by_name.insert(name, cover);
+        while self.weight > self.limit || self.order.len() > MAX_COVERS {
+            self.drop_oldest();
+        }
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some(cover) = self
+            .order
+            .pop_front()
+            .and_then(|name| self.by_name.remove(&name))
+        {
+            self.weight -= cover.weight();
         }
     }
 
     fn sweep(&mut self) {
-        let gone: Vec<String> = self
-            .by_name
-            .iter()
-            .filter(|(_, cover)| cover.at.elapsed() >= LIFETIME)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in gone {
-            self.remove(&name);
+        let old = |cover: &Cover| cover.at.elapsed() >= LIFETIME;
+        while let Some(name) = self.order.front()
+            && self.by_name.get(name).is_none_or(old)
+        {
+            self.drop_oldest();
         }
+    }
+}
+
+impl Cover {
+    fn weight(&self) -> usize {
+        self.bytes.len() + OVERHEAD
     }
 }
 
@@ -153,11 +201,10 @@ async fn main() -> Result<()> {
         .map(|url| url.trim_end_matches('/').to_owned())
         .filter(|url| !url.is_empty());
     let server = Arc::new(Server {
-        covers: Mutex::new(Covers {
-            by_name: HashMap::new(),
-            weight: 0,
-            limit,
-        }),
+        covers: Mutex::new(Covers::new(limit)),
+        uploads: Semaphore::new(UPLOADS),
+        rate: Rate::new(),
+        trusted: Trusted::from_env().context("cannot read TRUSTED_PROXIES")?,
         public,
     });
 
@@ -183,37 +230,90 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;
     tracing::info!("listening on port {port}, keeping up to {limit} bytes of covers");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-        .context("cannot serve")
+    tokio::select! {
+        () = serve_all(listener, app) => {}
+        () = shutdown() => {}
+    }
+    Ok(())
+}
+
+/// Takes connections, no more than [`MAX_CONNECTIONS`] at once, and answers each on a task of its
+/// own.
+async fn serve_all(listener: TcpListener, app: Router) {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEAD)
+        .max_buf_size(MAX_HEAD);
+    let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let held = room.clone().acquire_owned().await;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // the client went away before it was its turn
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                tracing::error!("cannot take a connection: {error}");
+                tokio::time::sleep(CROWDED).await;
+                continue;
+            }
+        };
+        let app = app.clone();
+        let answer = service_fn(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            app.clone().call(request)
+        });
+        let connection = http.serve_connection(TokioIo::new(stream), answer);
+        tokio::spawn(async move {
+            let _held = held;
+            if let Err(error) = connection.await {
+                tracing::debug!("a connection failed: {error}");
+            }
+        });
+    }
 }
 
 /// Takes the first file of a multipart upload, Uguu's `files[]`, when it is a small JPEG, PNG or
-/// WebP picture, and answers the address it is served at.
+/// WebP picture, and answers the address it is served at. Whatever follows the picture in the file
+/// is left out.
 async fn upload(
     State(server): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    mut form: Multipart,
+    form: Multipart,
 ) -> Response {
-    let bytes = loop {
-        match form.next_field().await {
-            Ok(Some(field)) if field.file_name().is_some() => match field.bytes().await {
-                Ok(bytes) => break bytes,
-                Err(_) => return Answer::failed(StatusCode::BAD_REQUEST, "cannot read the file"),
-            },
-            Ok(Some(_)) => continue,
-            Ok(None) => return Answer::failed(StatusCode::BAD_REQUEST, "no file was sent"),
-            Err(_) => return Answer::failed(StatusCode::BAD_REQUEST, "cannot read the form"),
-        }
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse().ok())
+        .unwrap_or(MAX_PICTURE)
+        .min(MAX_PICTURE);
+    let from = server.trusted.client(&headers, peer.ip());
+    if let Err(wait) = server.rate.spend(from, 1. + length as f64 / WEIGHT) {
+        let refusal = Answer::failed(StatusCode::TOO_MANY_REQUESTS, "too many uploads");
+        let wait = (wait.as_secs() + 1).to_string();
+        return ([(header::RETRY_AFTER, wait)], refusal).into_response();
+    }
+    let Ok(_room) = server.uploads.try_acquire() else {
+        return Answer::failed(StatusCode::SERVICE_UNAVAILABLE, "the server is busy");
+    };
+    let bytes = match tokio::time::timeout(UPLOAD, file(form)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(wrong)) => return Answer::failed(StatusCode::BAD_REQUEST, wrong),
+        Err(_) => return Answer::failed(StatusCode::REQUEST_TIMEOUT, "the upload took too long"),
     };
     if bytes.len() > MAX_PICTURE {
         return Answer::failed(StatusCode::PAYLOAD_TOO_LARGE, "the picture is too heavy");
     }
-    let (kind, extension) = match imagesize::image_type(&bytes) {
-        Ok(ImageType::Jpeg) => ("image/jpeg", "jpg"),
-        Ok(ImageType::Png) => ("image/png", "png"),
-        Ok(ImageType::Webp) => ("image/webp", "webp"),
+    let (format, kind, extension) = match imagesize::image_type(&bytes) {
+        Ok(ImageType::Jpeg) => (ImageType::Jpeg, "image/jpeg", "jpg"),
+        Ok(ImageType::Png) => (ImageType::Png, "image/png", "png"),
+        Ok(ImageType::Webp) => (ImageType::Webp, "image/webp", "webp"),
         _ => {
             return Answer::failed(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -226,6 +326,11 @@ async fn upload(
         Ok(_) => return Answer::failed(StatusCode::BAD_REQUEST, "the picture is too large"),
         Err(_) => return Answer::failed(StatusCode::BAD_REQUEST, "cannot read the picture"),
     }
+    let Some(end) = picture::end(&bytes, format) else {
+        return Answer::failed(StatusCode::BAD_REQUEST, "cannot read the picture");
+    };
+    // a copy holds no more memory than it counts for, which the buffer of an upload may
+    let bytes = Bytes::copy_from_slice(&bytes[..end]);
 
     let Some(public) = server.public.clone().or_else(|| {
         let host = headers.get(header::HOST)?.to_str().ok()?;
@@ -261,6 +366,20 @@ async fn upload(
         description: None,
     })
     .into_response()
+}
+
+/// The first file of a form, or what is wrong with the form.
+async fn file(mut form: Multipart) -> Result<Bytes, &'static str> {
+    while let Some(field) = form
+        .next_field()
+        .await
+        .map_err(|_| "cannot read the form")?
+    {
+        if field.file_name().is_some() {
+            return field.bytes().await.map_err(|_| "cannot read the file");
+        }
+    }
+    Err("no file was sent")
 }
 
 /// Serves the cover kept under `name` until its lifetime ends.
@@ -325,4 +444,40 @@ fn health(port: u16) -> Result<()> {
         "unhealthy"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cover(weight: usize) -> Cover {
+        Cover {
+            bytes: vec![0; weight - OVERHEAD].into(),
+            kind: "image/png",
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn the_oldest_covers_make_room() {
+        let mut covers = Covers::new(MAX_COVERS * 1_000);
+        for n in 0..=MAX_COVERS {
+            covers.insert(n.to_string(), cover(1_000));
+        }
+        // one too many
+        assert_eq!(covers.by_name.len(), MAX_COVERS);
+        assert!(!covers.by_name.contains_key("0"));
+        covers.insert("heavy".to_owned(), cover(10_000));
+        assert_eq!(covers.by_name.len(), MAX_COVERS - 9);
+        assert_eq!(covers.weight, covers.limit);
+        let Some(past) = Instant::now().checked_sub(LIFETIME) else {
+            return;
+        };
+        for name in ["11", "12"] {
+            covers.by_name.get_mut(name).unwrap().at = past;
+        }
+        covers.sweep();
+        assert_eq!(covers.order.front().unwrap(), "13");
+        assert_eq!(covers.weight, covers.limit - 2_000);
+    }
 }
