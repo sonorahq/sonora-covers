@@ -1,0 +1,38 @@
+name: dependency audit
+
+# An advisory can name a crate long after Cargo.lock last changed, so the lockfile is checked every
+# day as well as whenever it changes.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  pull_request:
+    paths:
+      - Cargo.lock
+      - .github/workflows/audit.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - .github/workflows/audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: /Cargo.lock
+          sparse-checkout-cone-mode: false
+
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.22.1
+
+      - name: check locked dependencies against RustSec
+        run: cargo-audit audit --file Cargo.lock
