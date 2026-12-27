@@ -32,7 +32,7 @@ struct Spent {
 
 /// A part of the internet that an allowance belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Network {
+pub enum Network {
     /// An IPv4 address or an IPv6 `/64`.
     Address(IpAddr),
     /// An IPv6 `/48`.
@@ -42,8 +42,8 @@ enum Network {
 }
 
 impl Network {
-    /// Everything an upload from `ip` counts against.
-    fn of(ip: IpAddr) -> Vec<Self> {
+    /// Every network an upload or a connection from `ip` counts against.
+    pub fn of(ip: IpAddr) -> Vec<Self> {
         match ip.to_canonical() {
             IpAddr::V4(v4) => vec![Self::Address(v4.into())],
             IpAddr::V6(v6) => {

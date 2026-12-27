@@ -39,6 +39,9 @@ uses it as its health check.
 A cover is a JPEG, PNG or WebP picture of at most 1 MiB and 1024 pixels a side. Whatever follows the
 picture in the file is left out. An upload may take 20 seconds, and 64 run at once.
 
+A connection carries one request and lasts 45 seconds at most. The server holds 1024 of them. An
+address may hold 32, an IPv6 `/48` 64 and a `/32` 256, and past that the answer is a 429.
+
 An address has an allowance of 30 and gets one back every 15 seconds. An upload takes one, and one
 more for every 128 KiB, so a common cover takes about 1.5 and the heaviest nine. An address is an
 IPv4 address or an IPv6 `/64`. An IPv6 `/48` gets three times as much and a `/32` 64 times. Past
