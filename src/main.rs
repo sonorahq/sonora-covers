@@ -4,11 +4,12 @@
 mod picture;
 mod proxy;
 mod rate;
+mod seats;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -25,6 +26,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use imagesize::ImageType;
 use rand::distr::{Alphanumeric, SampleString as _};
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_service::Service as _;
@@ -32,6 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::proxy::Trusted;
 use crate::rate::Rate;
+use crate::seats::Seats;
 
 /// The port the server listens on when `PORT` names none.
 const PORT: u16 = 8080;
@@ -59,8 +62,10 @@ const UPLOAD: Duration = Duration::from_secs(20);
 const WEIGHT: f64 = (128 << 10) as f64;
 /// How many connections the server holds at once. More wait until one ends.
 const MAX_CONNECTIONS: usize = 1024;
-/// How long a client may take to send the head of a request, which is also how long a connection
-/// may stay open without one.
+/// How long a connection may last, from its start until the whole answer is out. Each carries one
+/// request. The heaviest picture gets through in that time at 200 kbit/s.
+const LIFE: Duration = Duration::from_secs(45);
+/// How long a client may take to send the head of a request.
 const HEAD: Duration = Duration::from_secs(15);
 /// The most a connection may send as the head of a request.
 const MAX_HEAD: usize = 16 << 10;
@@ -77,6 +82,7 @@ struct Server {
     /// Room for one more upload to be read.
     uploads: Semaphore,
     rate: Rate,
+    seats: Seats,
     trusted: Trusted,
     /// The address covers are served under, from `PUBLIC_URL`, else taken from each upload's
     /// `Host`.
@@ -204,6 +210,7 @@ async fn main() -> Result<()> {
         covers: Mutex::new(Covers::new(limit)),
         uploads: Semaphore::new(UPLOADS),
         rate: Rate::new(),
+        seats: Seats::default(),
         trusted: Trusted::from_env().context("cannot read TRUSTED_PROXIES")?,
         public,
     });
@@ -225,13 +232,13 @@ async fn main() -> Result<()> {
             post(upload).layer(DefaultBodyLimit::max(MAX_PICTURE + (16 << 10))),
         )
         .route("/{name}", get(serve))
-        .with_state(server);
+        .with_state(server.clone());
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;
     tracing::info!("listening on port {port}, keeping up to {limit} bytes of covers");
     tokio::select! {
-        () = serve_all(listener, app) => {}
+        () = serve_all(listener, app, server) => {}
         () = shutdown() => {}
     }
     Ok(())
@@ -239,11 +246,7 @@ async fn main() -> Result<()> {
 
 /// Takes connections, no more than [`MAX_CONNECTIONS`] at once, and answers each on a task of its
 /// own.
-async fn serve_all(listener: TcpListener, app: Router) {
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(HEAD)
-        .max_buf_size(MAX_HEAD);
+async fn serve_all(listener: TcpListener, app: Router, server: Arc<Server>) {
     let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let held = room.clone().acquire_owned().await;
@@ -264,18 +267,49 @@ async fn serve_all(listener: TcpListener, app: Router) {
                 continue;
             }
         };
-        let app = app.clone();
-        let answer = service_fn(move |mut request: Request<Incoming>| {
-            request.extensions_mut().insert(ConnectInfo(peer));
-            app.clone().call(request)
-        });
-        let connection = http.serve_connection(TokioIo::new(stream), answer);
+        let answered = answer(stream, peer, app.clone(), server.clone());
         tokio::spawn(async move {
             let _held = held;
-            if let Err(error) = connection.await {
-                tracing::debug!("a connection failed: {error}");
-            }
+            answered.await;
         });
+    }
+}
+
+/// Answers the one request of a connection within [`LIFE`]. The connection counts against its client
+/// until the last byte of the answer is out, or is refused when that client holds too many.
+async fn answer(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    peer: SocketAddr,
+    app: Router,
+    server: Arc<Server>,
+) {
+    let seat = OnceLock::new();
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        let from = server.trusted.client(request.headers(), peer.ip());
+        let seated = server.seats.take(from).map(|taken| seat.set(taken));
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let mut app = app.clone();
+        async move {
+            match seated {
+                Some(_) => app.call(request).await,
+                None => Ok(Answer::failed(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many connections",
+                )),
+            }
+        }
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        // a reused connection would count against whoever used it last
+        .keep_alive(false)
+        .header_read_timeout(HEAD)
+        .max_buf_size(MAX_HEAD)
+        .serve_connection(TokioIo::new(stream), service);
+    match tokio::time::timeout(LIFE, connection).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!("a connection failed: {error}"),
+        Err(_) => tracing::debug!("a connection took too long"),
     }
 }
 
@@ -448,6 +482,8 @@ fn health(port: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
 
     fn cover(weight: usize) -> Cover {
@@ -479,5 +515,37 @@ mod tests {
         covers.sweep();
         assert_eq!(covers.order.front().unwrap(), "13");
         assert_eq!(covers.weight, covers.limit - 2_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_nobody_reads_gives_its_connection_back() {
+        let server = Arc::new(Server {
+            covers: Mutex::new(Covers::new(0)),
+            uploads: Semaphore::new(UPLOADS),
+            rate: Rate::new(),
+            seats: Seats::default(),
+            trusted: Trusted::from_env().unwrap(),
+            public: None,
+        });
+        let app = Router::new().route("/", get(|| async { vec![0; MAX_PICTURE] }));
+        let peer = SocketAddr::from(([203, 0, 113, 1], 1));
+        let ask = async || {
+            let (mut client, stream) = tokio::io::duplex(1 << 10);
+            client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let answered = answer(stream, peer, app.clone(), server.clone());
+            (client, tokio::spawn(answered))
+        };
+        let mut stalled = Vec::new();
+        while server.seats.take(peer.ip()).is_some() {
+            stalled.push(ask().await);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (mut client, _) = ask().await;
+        let mut refusal = String::new();
+        client.read_to_string(&mut refusal).await.unwrap();
+        assert!(refusal.starts_with("HTTP/1.1 429"));
+        tokio::time::sleep(LIFE).await;
+        assert!(stalled.iter().all(|(_, answered)| answered.is_finished()));
+        assert!(server.seats.take(peer.ip()).is_some());
     }
 }
