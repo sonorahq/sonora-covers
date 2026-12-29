@@ -37,12 +37,12 @@ uses it as its health check.
 ## Limits
 
 A cover is a JPEG, PNG or WebP picture of at most 1 MiB and 1024 pixels a side. Whatever follows the
-picture in the file is left out. An upload may take 20 seconds, and 64 run at once. An
-address may have 8 of them, an IPv6 `/48` 16 and a `/32` 32, and past that the answer is a 429.
+picture in the file is left out. An upload may take 20 seconds, and 64 run at once. An address may
+have 8 of them, an IPv6 `/48` 16 and a `/32` 32, and past that the answer is a 429.
 
-A connection carries one request and lasts until the client closes it, 45 seconds at most. The server
-holds 1024 of them. An
-address may hold 32, an IPv6 `/48` 64 and a `/32` 256, and past that the answer is a 429.
+A connection carries one request and lasts until the client closes it, 45 seconds at most. The
+server holds 1024 of them. An address may hold 32, an IPv6 `/48` 64 and a `/32` 256, and past that
+the answer is a 429.
 
 An address has an allowance of 30 and gets one back every 15 seconds. An upload takes one, and one
 more for every 128 KiB, so a common cover takes about 1.5 and the heaviest nine. An address is an
