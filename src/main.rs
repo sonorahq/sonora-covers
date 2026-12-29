@@ -26,8 +26,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use imagesize::ImageType;
 use rand::distr::{Alphanumeric, SampleString as _};
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
 use tower_service::Service as _;
 use tracing_subscriber::EnvFilter;
@@ -62,13 +62,18 @@ const UPLOAD: Duration = Duration::from_secs(20);
 const WEIGHT: f64 = (128 << 10) as f64;
 /// How many connections the server holds at once. More wait until one ends.
 const MAX_CONNECTIONS: usize = 1024;
-/// How long a connection may last, from its start until the whole answer is out. Each carries one
-/// request. The heaviest picture gets through in that time at 200 kbit/s.
+/// How long a connection may last, from its start until the client has read the whole answer and
+/// closed it. Each carries one request. The heaviest picture gets through in that time at 200 kbit/s.
 const LIFE: Duration = Duration::from_secs(45);
 /// How long a client may take to send the head of a request.
 const HEAD: Duration = Duration::from_secs(15);
 /// The most a connection may send as the head of a request.
 const MAX_HEAD: usize = 16 << 10;
+/// How much of an answer the system holds for a client that has not read it yet, in bytes. Linux
+/// uses up to twice as much.
+const UNREAD: u32 = 128 << 10;
+/// How many connections wait to be taken.
+const BACKLOG: u32 = 1024;
 /// How long to wait before taking connections again when the system has no room for another.
 const CROWDED: Duration = Duration::from_secs(1);
 /// How often covers past their lifetime are dropped.
@@ -233,8 +238,7 @@ async fn main() -> Result<()> {
         )
         .route("/{name}", get(serve))
         .with_state(server.clone());
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
+    let listener = listen(SocketAddr::from(([0, 0, 0, 0], port)))
         .with_context(|| format!("cannot listen on port {port}"))?;
     tracing::info!("listening on port {port}, keeping up to {limit} bytes of covers");
     tokio::select! {
@@ -242,6 +246,16 @@ async fn main() -> Result<()> {
         () = shutdown() => {}
     }
     Ok(())
+}
+
+/// Listens on `address`. Every connection taken there gets the send buffer of [`UNREAD`] bytes.
+fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(UNREAD)?;
+    socket.bind(address)?;
+    socket.listen(BACKLOG)
 }
 
 /// Takes connections, no more than [`MAX_CONNECTIONS`] at once, and answers each on a task of its
@@ -267,24 +281,29 @@ async fn serve_all(listener: TcpListener, app: Router, server: Arc<Server>) {
                 continue;
             }
         };
-        let answered = answer(stream, peer, app.clone(), server.clone());
+        let (app, server) = (app.clone(), server.clone());
         tokio::spawn(async move {
             let _held = held;
-            answered.await;
+            let mut stream = stream;
+            if answer(&mut stream, peer, app, server).await {
+                // otherwise the system goes on sending an unread answer for minutes
+                stream.set_zero_linger().ok();
+            }
         });
     }
 }
 
-/// Answers the one request of a connection within [`LIFE`]. The connection counts against its client
-/// until the last byte of the answer is out, or is refused when that client holds too many.
+/// Answers the one request of a connection within [`LIFE`], and says whether the client was let in.
+/// Its connection then counts against it until it closes it, since an answer handed to the system may
+/// still be unread. A client that holds too many is refused without waiting for it to read that.
 async fn answer(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     peer: SocketAddr,
     app: Router,
     server: Arc<Server>,
-) {
+) -> bool {
     let seat = OnceLock::new();
-    let service = service_fn(move |mut request: Request<Incoming>| {
+    let service = service_fn(|mut request: Request<Incoming>| {
         let from = server.trusted.client(request.headers(), peer.ip());
         let seated = server.seats.take(from).map(|taken| seat.set(taken));
         request.extensions_mut().insert(ConnectInfo(peer));
@@ -299,18 +318,25 @@ async fn answer(
             }
         }
     });
-    let connection = http1::Builder::new()
-        .timer(TokioTimer::new())
-        // a reused connection would count against whoever used it last
-        .keep_alive(false)
-        .header_read_timeout(HEAD)
-        .max_buf_size(MAX_HEAD)
-        .serve_connection(TokioIo::new(stream), service);
-    match tokio::time::timeout(LIFE, connection).await {
+    let whole = async {
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            // a reused connection would count against whoever used it last
+            .keep_alive(false)
+            .header_read_timeout(HEAD)
+            .max_buf_size(MAX_HEAD)
+            .serve_connection(TokioIo::new(&mut *stream), service)
+            .await?;
+        let mut rest = [0; 1 << 10];
+        while seat.get().is_some() && stream.read(&mut rest).await.is_ok_and(|read| read > 0) {}
+        hyper::Result::Ok(())
+    };
+    match tokio::time::timeout(LIFE, whole).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::debug!("a connection failed: {error}"),
         Err(_) => tracing::debug!("a connection took too long"),
     }
+    seat.get().is_some()
 }
 
 /// Takes the first file of a multipart upload, Uguu's `files[]`, when it is a small JPEG, PNG or
@@ -482,7 +508,7 @@ fn health(port: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
 
     use super::*;
 
@@ -527,20 +553,25 @@ mod tests {
             trusted: Trusted::from_env().unwrap(),
             public: None,
         });
-        let app = Router::new().route("/", get(|| async { vec![0; MAX_PICTURE] }));
+        let app = Router::new()
+            .route("/", get(|| async { vec![0; MAX_PICTURE] }))
+            .route("/small", get(|| async { "small" }));
         let peer = SocketAddr::from(([203, 0, 113, 1], 1));
-        let ask = async || {
-            let (mut client, stream) = tokio::io::duplex(1 << 10);
-            client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-            let answered = answer(stream, peer, app.clone(), server.clone());
+        let ask = async |path: &str| {
+            let (mut client, mut stream) = tokio::io::duplex(1 << 10);
+            let request = format!("GET {path} HTTP/1.1\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (app, server) = (app.clone(), server.clone());
+            let answered = async move { answer(&mut stream, peer, app, server).await };
             (client, tokio::spawn(answered))
         };
         let mut stalled = Vec::new();
         while server.seats.take(peer.ip()).is_some() {
-            stalled.push(ask().await);
+            stalled.push(ask("/").await);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let (mut client, _) = ask().await;
+        let (mut client, refused) = ask("/").await;
+        assert!(!refused.await.unwrap());
         let mut refusal = String::new();
         client.read_to_string(&mut refusal).await.unwrap();
         assert!(refusal.starts_with("HTTP/1.1 429"));
@@ -550,5 +581,13 @@ mod tests {
             answered.await.unwrap();
         }
         assert!(server.seats.take(peer.ip()).is_some());
+
+        // an answer that fits into the buffers on the way is as unread as a long one
+        let (client, answered) = ask("/small").await;
+        tokio::time::sleep(LIFE / 2).await;
+        assert!(!answered.is_finished());
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(answered.is_finished());
     }
 }
