@@ -37,7 +37,8 @@ uses it as its health check.
 ## Limits
 
 A cover is a JPEG, PNG or WebP picture of at most 1 MiB and 1024 pixels a side. Whatever follows the
-picture in the file is left out. An upload may take 20 seconds, and 64 run at once.
+picture in the file is left out. An upload may take 20 seconds, and 64 run at once. An
+address may have 8 of them, an IPv6 `/48` 16 and a `/32` 32, and past that the answer is a 429.
 
 A connection carries one request and lasts until the client closes it, 45 seconds at most. The server
 holds 1024 of them. An

@@ -34,7 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::proxy::Trusted;
 use crate::rate::Rate;
-use crate::seats::Seats;
+use crate::seats::{Limits, Seats};
 
 /// The port the server listens on when `PORT` names none.
 const PORT: u16 = 8080;
@@ -55,11 +55,23 @@ const MAX_COVERS: usize = 20_000;
 const OVERHEAD: usize = 512;
 /// How many uploads are read at once. Each may hold a whole picture in memory.
 const UPLOADS: usize = 64;
+/// How many of them one client may hold.
+const UPLOADS_EACH: Limits = Limits {
+    address: 8,
+    site: 16,
+    provider: 32,
+};
 /// How long one upload may take.
 const UPLOAD: Duration = Duration::from_secs(20);
 /// An upload counts once more against the allowance of its address for every so many bytes. A
 /// cover from Sonora mostly stays below it.
 const WEIGHT: f64 = (128 << 10) as f64;
+/// How many connections one client may hold.
+const CONNECTIONS_EACH: Limits = Limits {
+    address: 32,
+    site: 64,
+    provider: 256,
+};
 /// How many connections the server holds at once. More wait until one ends.
 const MAX_CONNECTIONS: usize = 1024;
 /// How long a connection may last, from its start until the client has read the whole answer and
@@ -86,7 +98,10 @@ struct Server {
     covers: Mutex<Covers>,
     /// Room for one more upload to be read.
     uploads: Semaphore,
+    /// The uploads every client is sending.
+    uploading: Seats,
     rate: Rate,
+    /// The connections every client holds.
     seats: Seats,
     trusted: Trusted,
     /// The address covers are served under, from `PUBLIC_URL`, else taken from each upload's
@@ -214,8 +229,9 @@ async fn main() -> Result<()> {
     let server = Arc::new(Server {
         covers: Mutex::new(Covers::new(limit)),
         uploads: Semaphore::new(UPLOADS),
+        uploading: Seats::new(UPLOADS_EACH),
         rate: Rate::new(),
-        seats: Seats::default(),
+        seats: Seats::new(CONNECTIONS_EACH),
         trusted: Trusted::from_env().context("cannot read TRUSTED_PROXIES")?,
         public,
     });
@@ -354,6 +370,9 @@ async fn upload(
         .unwrap_or(MAX_PICTURE)
         .min(MAX_PICTURE);
     let from = server.trusted.client(&headers, peer.ip());
+    let Some(_place) = server.uploading.take(from) else {
+        return Answer::failed(StatusCode::TOO_MANY_REQUESTS, "too many uploads at once");
+    };
     if let Err(wait) = server.rate.spend(from, 1. + length as f64 / WEIGHT) {
         let refusal = Answer::failed(StatusCode::TOO_MANY_REQUESTS, "too many uploads");
         let wait = (wait.as_secs() + 1).to_string();
@@ -548,8 +567,9 @@ mod tests {
         let server = Arc::new(Server {
             covers: Mutex::new(Covers::new(0)),
             uploads: Semaphore::new(UPLOADS),
+            uploading: Seats::new(UPLOADS_EACH),
             rate: Rate::new(),
-            seats: Seats::default(),
+            seats: Seats::new(CONNECTIONS_EACH),
             trusted: Trusted::from_env().unwrap(),
             public: None,
         });
